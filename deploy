@@ -255,7 +255,7 @@ _setup_bat() {
 	echo "Leaving $submodules_path/bat"
 
 	# manpage
-	\cp "$(find "$submodules_path"/bat/target/release/build/bat-* -type f -name 'bat.1')" "$HOME/.cargo/share/man/man1"
+	\cp "$(find "$submodules_path"/bat/target/release/build/bat -type f -name 'bat.1')" "$HOME/.cargo/share/man/man1"
 
 	# shell completion (https://github.com/sharkdp/bat#from-cratesio
 	case $shell_basename in
