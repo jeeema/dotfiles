@@ -121,7 +121,7 @@ tabs -4 # Tab-stop must be of length 4!
 # ================ CLI tools ================
 
 # ble.sh
-if [[ "${SHELL##*/}" != 'brush' ]]; then
+if [[ -z "${BRUSH_VERSION:-}" ]]; then
 	if [ -f "$HOME/.local/share/blesh/ble.sh" ]; then
 		# shellcheck disable=SC1091
 		. -- "$HOME/.local/share/blesh/ble.sh"
@@ -138,7 +138,7 @@ if command -v keychain >/dev/null 2>&1; then
 fi
 
 # fnm
-if [[ "${SHELL##*/}" != 'brush' ]]; then
+if [[ -z "${BRUSH_VERSION:-}" ]]; then
 	if command -v fnm >/dev/null 2>&1; then
 		eval "$(fnm env --use-on-cd --shell bash)"
 	fi
