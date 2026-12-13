@@ -24,7 +24,7 @@ shopt -s failglob
 # ====================================================================
 
 readonly self_name="${0##*/}"
-readonly script_version='2026.08.24'
+readonly script_version='2026.12.14'
 
 debug_flag='false'
 verbose_flag='false'
@@ -87,6 +87,7 @@ gh_bin=''
 SELECTED_CANDIDATE=''
 SELECTION_SKIPPED='false'
 INSTALLED_BINARY=''
+RELEASE_BINARY=''
 NODE_BIN=''
 NPM_BIN=''
 NODE_RUNTIME_BIN_DIR=''
@@ -143,14 +144,24 @@ _print_version() {
 }
 
 # Sets SELECTED_CANDIDATE and SELECTION_SKIPPED. A menu is shown only when
-# more than one candidate remains after filtering for the current platform.
+# more than one candidate remains, unless --always-menu is supplied.
 # Passing --allow-skip adds "0) skip" to that menu.
 _select_candidate() {
-	local allow_skip='false'
-	if [[ "${1:-}" == '--allow-skip' ]]; then
-		allow_skip='true'
+	local allow_skip='false' always_menu='false'
+	while (($# > 0)); do
+		case "$1" in
+		--allow-skip)
+			allow_skip='true'
+			;;
+		--always-menu)
+			always_menu='true'
+			;;
+		*)
+			break
+			;;
+		esac
 		shift
-	fi
+	done
 	local -r label="$1"
 	shift
 	local -a choices=("$@")
@@ -170,32 +181,34 @@ _select_candidate() {
 		_die "no compatible release asset found for $label (arch=$arch, libc=$libc)"
 		;;
 	1)
-		SELECTED_CANDIDATE="${choices[0]}"
-		;;
-	*)
-		[[ -t 0 ]] || _die "multiple release assets found for $label; run this script interactively"
-		printf '\nSelect a release asset for %s:\n' "$label" >&2
-		if [[ "$allow_skip" == 'true' ]]; then
-			printf '0) skip\n' >&2
-		fi
-		PS3='Enter the number: '
-		select choice in "${choices[@]}"; do
-			if [[ "$allow_skip" == 'true' && "$REPLY" == '0' ]]; then
-				SELECTION_SKIPPED='true'
-				break
-			fi
-			if [[ -n "${choice:-}" ]]; then
-				SELECTED_CANDIDATE="$choice"
-				break
-			fi
-			printf 'Invalid selection: %s\n' "$REPLY" >&2
-		done
-		if [[ "$SELECTION_SKIPPED" == 'true' ]]; then
+		if [[ "$always_menu" == 'false' ]]; then
+			SELECTED_CANDIDATE="${choices[0]}"
 			return 0
 		fi
-		[[ -n "$SELECTED_CANDIDATE" ]] || _die "no release asset selected for $label"
 		;;
 	esac
+
+	[[ -t 0 ]] || _die "release asset selection required for $label; run this script interactively"
+	printf '\nSelect a release asset for %s:\n' "$label" >&2
+	if [[ "$allow_skip" == 'true' ]]; then
+		printf '0) skip\n' >&2
+	fi
+	PS3='Enter the number: '
+	select choice in "${choices[@]}"; do
+		if [[ "$allow_skip" == 'true' && "$REPLY" == '0' ]]; then
+			SELECTION_SKIPPED='true'
+			break
+		fi
+		if [[ -n "${choice:-}" ]]; then
+			SELECTED_CANDIDATE="$choice"
+			break
+		fi
+		printf 'Invalid selection: %s\n' "$REPLY" >&2
+	done
+	if [[ "$SELECTION_SKIPPED" == 'true' ]]; then
+		return 0
+	fi
+	[[ -n "$SELECTED_CANDIDATE" ]] || _die "no release asset selected for $label"
 }
 
 _extract_archive() {
@@ -323,9 +336,9 @@ _install_file_atomically() {
 	mv -f -- "$staged" "$destination"
 }
 
-# Locates a binary in an extracted release and installs it. If an unusual
-# archive contains multiple files with the same name, select is used.
-_install_binary_from_tree() {
+# Locates a binary in an extracted release and sets RELEASE_BINARY. If an
+# unusual archive contains multiple files with the same name, select is used.
+_find_binary_from_tree() {
 	local -r tree="$1"
 	local -r binary_name="$2"
 	local -a matches=()
@@ -350,8 +363,41 @@ _install_binary_from_tree() {
 		match="$tree/$SELECTED_CANDIDATE"
 	fi
 
-	INSTALLED_BINARY="$install_bin_dir/$binary_name"
-	_install_file_atomically "$match" "$INSTALLED_BINARY" '0755'
+	RELEASE_BINARY="$match"
+}
+
+# Test a staged executable on the destination filesystem (TMPDIR may be
+# mounted noexec). Replace the existing binary only after a successful test.
+# Return 1 only for a failed smoke test; filesystem errors remain fatal.
+# Explicitly check commands because this function is called in a conditional.
+_install_checked_binary() {
+	local -r source="$1"
+	local -r binary_name="$2"
+	local -r destination="$install_bin_dir/$binary_name"
+	local staged
+
+	INSTALLED_BINARY=''
+	[[ ! -d "$destination" ]] || _die "installation destination is a directory: $destination"
+	mkdir -p "$install_bin_dir" || _die "could not create $install_bin_dir"
+	staged=$(mktemp "$install_bin_dir/.$binary_name.XXXXXXXX") ||
+		_die "could not stage $binary_name"
+	if ! install -m '0755' "$source" "$staged"; then
+		rm -f -- "$staged"
+		_die "could not stage $binary_name"
+	fi
+
+	printf '   Checking %s --version\n' "$binary_name"
+	if ! "$staged" --version >/dev/null; then
+		rm -f -- "$staged" || _die "could not remove $staged"
+		_warn "$binary_name failed its smoke test; existing installation left unchanged"
+		return 1
+	fi
+
+	if ! mv -fT -- "$staged" "$destination"; then
+		rm -f -- "$staged"
+		_die "could not install $binary_name"
+	fi
+	INSTALLED_BINARY="$destination"
 	printf '✅ Installed %s\n' "$INSTALLED_BINARY"
 }
 
@@ -498,6 +544,7 @@ _safe_ln_s() {
 	local -r destination="$2"
 	local current=''
 
+	[[ -n "$destination" ]] || _die 'empty symlink destination'
 	if [[ ! -e "$source" && ! -L "$source" ]]; then
 		_warn "dotfile source does not exist; skipped: $source"
 		return 0
@@ -594,7 +641,9 @@ _bootstrap_github_cli() {
 	_extract_archive "$archive" "$extract_dir"
 	rm -f -- "$archive"
 
-	_install_binary_from_tree "$extract_dir" 'gh'
+	_find_binary_from_tree "$extract_dir" 'gh'
+	_install_checked_binary "$RELEASE_BINARY" 'gh' ||
+		_die 'GitHub CLI is required and its release binary failed the smoke test'
 	gh_bin="$INSTALLED_BINARY"
 	_install_man_pages_from_tree "$extract_dir"
 	_install_bash_completion 'gh' "$extract_dir" 'gh' "$gh_bin"
@@ -677,12 +726,22 @@ _candidate_assets() {
 	local -r tool="$1"
 	local -r metadata="$2"
 	local name digest
+	local -a preferred=() others=()
 
+	# Prefer musl assets without hiding GNU alternatives. Preserve the
+	# upstream order within each group.
 	while IFS=$'\t' read -r name digest; do
 		if _asset_matches_platform "$tool" "$name"; then
-			printf '%s\n' "$name"
+			if [[ "$name" == *-linux-musl.tar.gz ]]; then
+				preferred+=("$name")
+			else
+				others+=("$name")
+			fi
 		fi
 	done < <(tail -n +2 "$metadata")
+	if ((${#preferred[@]} + ${#others[@]} > 0)); then
+		printf '%s\n' "${preferred[@]}" "${others[@]}"
+	fi
 }
 
 _asset_digest() {
@@ -781,8 +840,15 @@ _configure_tool() {
 
 	case "$tool" in
 	bat)
-		_safe_ln_s "$dotfiles_path/bat/config" "$("$INSTALLED_BINARY" --config-file)"
-		_safe_ln_s "$dotfiles_path/bat/themes" "$("$INSTALLED_BINARY" --config-dir)/themes"
+		local config_file config_dir
+		config_file=$("$INSTALLED_BINARY" --config-file) ||
+			_die 'failed to determine bat configuration file'
+		config_dir=$("$INSTALLED_BINARY" --config-dir) ||
+			_die 'failed to determine bat configuration directory'
+		[[ -n "$config_file" && -n "$config_dir" ]] ||
+			_die 'bat returned an empty configuration path'
+		_safe_ln_s "$dotfiles_path/bat/config" "$config_file"
+		_safe_ln_s "$dotfiles_path/bat/themes" "$config_dir/themes"
 		"$INSTALLED_BINARY" cache --build # Update the binary cache
 		;;
 	fd)
@@ -797,8 +863,8 @@ _configure_tool() {
 _install_release_tool() {
 	local -r tool="$1"
 	local repo binary completion_name package_kind='archive'
-	local metadata tag asset archive extract_dir
-	local -a candidates=()
+	local metadata tag asset archive extract_dir candidate
+	local -a candidates=() remaining=() selection_options=(--allow-skip)
 
 	case "$tool" in
 	bat)
@@ -876,28 +942,57 @@ _install_release_tool() {
 	[[ -n "$tag" ]] || _die "release tag is missing for $repo"
 
 	mapfile -t candidates < <(_candidate_assets "$tool" "$metadata")
-	_select_candidate --allow-skip "$tool ($tag)" "${candidates[@]}"
-	if [[ "$SELECTION_SKIPPED" == 'true' ]]; then
-		printf '⏭️  Skipped %s\n' "$tool"
-		return 0
-	fi
-	asset="$SELECTED_CANDIDATE"
-	archive="$tmp_root/$asset"
+	INSTALLED_BINARY=''
+	while :; do
+		_select_candidate "${selection_options[@]}" "$tool ($tag)" "${candidates[@]}"
+		if [[ "$SELECTION_SKIPPED" == 'true' ]]; then
+			printf '⏭️  Skipped %s\n' "$tool"
+			return 0
+		fi
+		asset="$SELECTED_CANDIDATE"
+		archive="$tmp_root/$asset"
 
-	_download_release_asset "$repo" "$tag" "$asset" "$tmp_root"
-	_verify_release_asset "$repo" "$tag" "$metadata" "$asset" "$archive"
+		_download_release_asset "$repo" "$tag" "$asset" "$tmp_root"
+		_verify_release_asset "$repo" "$tag" "$metadata" "$asset" "$archive"
 
-	if [[ "$package_kind" == 'binary' ]]; then
-		INSTALLED_BINARY="$install_bin_dir/$binary"
-		_install_file_atomically "$archive" "$INSTALLED_BINARY" '0755'
-		printf '✅ Installed %s\n' "$INSTALLED_BINARY"
+		if [[ "$package_kind" == 'binary' ]]; then
+			RELEASE_BINARY="$archive"
+		else
+			# Each attempt gets a clean tree; do not mix rejected assets.
+			extract_dir="$tmp_root/extract-$tool"
+			_extract_archive "$archive" "$extract_dir"
+			_find_binary_from_tree "$extract_dir" "$binary"
+		fi
+
+		if _install_checked_binary "$RELEASE_BINARY" "$binary"; then
+			rm -f -- "$archive"
+			break
+		fi
+
+		# Only a failed executable smoke test is recoverable. Download,
+		# verification and extraction errors still abort the deployment.
 		rm -f -- "$archive"
-	else
-		extract_dir="$tmp_root/extract-$tool"
-		_extract_archive "$archive" "$extract_dir"
-		rm -f -- "$archive"
+		if [[ "$package_kind" == 'archive' ]]; then
+			rm -rf -- "$extract_dir"
+		fi
+		_warn "rejecting $asset"
+		remaining=()
+		for candidate in "${candidates[@]}"; do
+			if [[ "$candidate" != "$asset" ]]; then
+				remaining+=("$candidate")
+			fi
+		done
+		candidates=("${remaining[@]}")
+		if ((${#candidates[@]} == 0)); then
+			_warn "no untried release assets remain for $tool ($tag)"
+			printf '⏭️  Skipped %s\n' "$tool"
+			return 0
+		fi
+		# Offer skip even if just one alternative remains.
+		selection_options=(--allow-skip --always-menu)
+	done
 
-		_install_binary_from_tree "$extract_dir" "$binary"
+	if [[ "$package_kind" == 'archive' ]]; then
 		_install_man_pages_from_tree "$extract_dir"
 		if [[ -n "$completion_name" ]]; then
 			_install_bash_completion "$tool" "$extract_dir" "$completion_name" "$INSTALLED_BINARY" "$repo" "$tag"
@@ -1135,6 +1230,9 @@ Targets:
   ruff, all
 
 Notes:
+  musl release assets are listed first when available. Native GitHub Release
+  executables are tested before replacement; failed optional tool assets can
+  be skipped or retried with another asset. GitHub CLI is required.
   Bear is skipped while upstream provides no precompiled release binary.
   Nerd Fonts are not installed; install and select one in the local terminal.
   bash-language-server is installed from the npm artifact matching the latest
