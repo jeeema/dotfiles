@@ -12,6 +12,10 @@ __pycache__/
 # binary files
 *.out
 
+# compressed files
+*.zip
+*.tar.gz
+
 # macOS
 .DS_Store
 
